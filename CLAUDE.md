@@ -7,12 +7,12 @@ Go 1.26 workspace of five services plus a shared module. Read
 
 | Module      | Transport                 | Owns                                   |
 |-------------|---------------------------|----------------------------------------|
-| `order`     | HTTP `:8080` (ogen)       | orders (Postgres), the only public API |
+| `order`     | HTTP via Nginx `:8080` (ogen), 3 replicas | orders (Postgres), the only public API; per-IP rate limit (GCRA, `redis-ratelimit`) |
 | `inventory` | gRPC `:50051`             | parts catalog + stock (Postgres)       |
 | `payment`   | gRPC `:50052`             | payments (stateless)                   |
 | `assembly`  | Kafka only (no port)      | simulated ship assembly (stateless)    |
 | `iam`       | gRPC `:50053`             | users (Postgres, bcrypt) + sessions (Redis, 24 h TTL) |
-| `shared`    | —                         | proto/OpenAPI contracts, generated code, `pkg/kafka`, `pkg/auth`, telemetry (`pkg/logger`, `pkg/metrics`, `pkg/tracing`) |
+| `shared`    | —                         | proto/OpenAPI contracts, generated code, `pkg/kafka`, `pkg/auth`, `pkg/ratelimit`, telemetry (`pkg/logger`, `pkg/metrics`, `pkg/tracing`) |
 
 Order flow: `POST /orders` (Inventory `ReserveParts`) → `POST /orders/{id}/pay`
 (Payment `PayOrder`, status `PAID`, publish `OrderPaid`) → AssemblyService
@@ -25,6 +25,12 @@ Inventory's gRPC interceptor call IAM `Whoami` on every request (no caching);
 Order forwards the session to Inventory as outgoing metadata `session-uuid`;
 an order's `user_uuid` comes from the session. Missing/invalid session → HTTP
 401 / gRPC `Unauthenticated`. Inventory `CommitParts` is exempt (Kafka path).
+
+Edge: Nginx (:8080) balances round-robin over 3 Order replicas. Each replica
+checks every request (before auth) against one GCRA budget per client IP in
+`redis-ratelimit` (`RATE_LIMIT_RPS`/`RATE_LIMIT_BURST`, default 50/50) — the
+limit is shared, not ×3. Over the limit → 429 + `Retry-After`; Redis down →
+fail open.
 
 Observability: every service exports OTLP (logs + traces; Order also
 business metrics) to the OTel Collector → Elasticsearch `otel-logs`/Kibana,
@@ -62,6 +68,7 @@ non-pending order → `ErrOrderAlreadyPaid` / `ErrOrderCancelled` /
 | `task up` / `stop` / `down` | core stack via `deploy/compose/docker-compose.yaml` (project `ms-ex`), telemetry export off |
 | `task up-all` | core + `observability` profile (collector, ES/Kibana, Prometheus/Grafana, Jaeger) |
 | `task migrate:{order,inventory,iam}:{up,down,status}` | goose |
+| `task load:http` | vegeta through Nginx (`RATE`=200/s, `DURATION`=60s): shared limit (200 vs 429) and round-robin |
 | `task test:e2e` | `scripts/e2e_test.sh`: `up-all` stack, Kafka chain, telemetry checks; tears down after |
 | `task run:{order,inventory,payment,assembly,iam}` | run one service on the host |
 
@@ -117,3 +124,4 @@ e2e — step 4 is on you before opening the PR.
 - Authentication only — no roles/ownership checks; no Whoami caching, no
   refresh tokens, fixed session TTL (all by design for this stage).
 - Traces stop at Kafka (no context in message headers); Assembly exports logs only.
+- Rate limit is per client IP only and fails open when `redis-ratelimit` is down.

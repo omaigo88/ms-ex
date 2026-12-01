@@ -1,0 +1,14 @@
+# Build context for the service images (repo root). Only Go sources and
+# module files are needed; keep tools, VCS data and infra config out so the
+# context stays small (bin/ alone is hundreds of MB).
+.git
+.github
+.claude
+bin
+coverage
+deploy/compose
+docs
+scripts
+*.env
+**/*_test.go
+**/mocks

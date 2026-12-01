@@ -22,7 +22,7 @@ that step. Never report a step as passed without having run it in this session.
 6. `task test` — every package `ok`, no `DATA RACE`.
 7. `task test:api`
 8. `task test:coverage` — must meet the 40% threshold.
-9. **E2E** — required if the change touches migrations, compose/Dockerfiles,
+9. **E2E** — required if the change touches migrations, compose/the Dockerfile,
    Kafka, cross-service flow, or anything visible through the HTTP API:
    ```bash
    task down >/dev/null 2>&1

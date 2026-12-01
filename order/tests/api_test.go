@@ -27,7 +27,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -53,6 +55,7 @@ import (
 	authv1 "github.com/omaigo88/shared/pkg/proto/auth/v1"
 	inventoryv1 "github.com/omaigo88/shared/pkg/proto/inventory/v1"
 	paymentv1 "github.com/omaigo88/shared/pkg/proto/payment/v1"
+	"github.com/omaigo88/shared/pkg/ratelimit"
 )
 
 // Preloaded UUIDs and part prices (from inventory/pkg/repository/memory.go)
@@ -1675,4 +1678,50 @@ func TestOrder_Assembled_CommitsPartsAndBlocksCancelAndPay(t *testing.T) {
 	_, repayResp := payOrder(t, createResult.OrderUUID, &PayOrderRequest{PaymentMethod: "CARD"})
 	defer func() { _ = repayResp.Body.Close() }()
 	assert.Equal(t, http.StatusConflict, repayResp.StatusCode)
+}
+
+// Rate limiting
+
+func TestRateLimit_SharedAcrossInstances(t *testing.T) {
+	mr := miniredis.RunT(t)
+
+	orderServer, err := orderAPI.SetupServer(orderAPI.NewHandler(orderSvc))
+	require.NoError(t, err)
+
+	limit := ratelimit.Limit{Rate: 0.001, Burst: 4} // no refill within the test
+
+	// Two Order instances, each with its own Redis client and Limiter, both
+	// pointing at one Redis — like the replicas behind Nginx.
+	newInstance := func() *httptest.Server {
+		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = client.Close() })
+
+		srv := httptest.NewServer(orderAPI.RateLimitMiddleware(ratelimit.New(client, "order-http"), limit)(
+			orderAPI.AuthMiddleware(authClient)(orderServer),
+		))
+		t.Cleanup(srv.Close)
+
+		return srv
+	}
+	instances := []*httptest.Server{newInstance(), newInstance()}
+
+	statuses := map[int]int{}
+
+	for i := range 10 {
+		req, reqErr := http.NewRequest(http.MethodGet, instances[i%2].URL+"/api/v1/orders/"+uuid.NewString(), nil)
+		require.NoError(t, reqErr)
+
+		resp, doErr := httpClient.Do(req)
+		require.NoError(t, doErr)
+		_ = resp.Body.Close()
+
+		statuses[resp.StatusCode]++
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			assert.NotEmpty(t, resp.Header.Get("Retry-After"))
+		}
+	}
+
+	assert.Equal(t, 4, statuses[http.StatusNotFound], "the burst of 4 is shared by both instances, not 4 each")
+	assert.Equal(t, 6, statuses[http.StatusTooManyRequests])
 }

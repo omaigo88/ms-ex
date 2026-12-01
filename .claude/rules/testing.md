@@ -42,4 +42,11 @@ Three levels; a change usually touches the first two, sometimes the third.
      stable sentinel.
    - Number new scenarios and keep the header comment accurate.
 
+4. **Load** (`task load:http`, `scripts/load_http.sh`) — manual, against a
+   running stack: vegeta through Nginx, prints accepted vs 429 against the
+   shared-limit expectation and the per-replica split. Not part of CI or e2e.
+
+Unit tests for Redis-backed code use **miniredis** (it runs Lua and honours
+`SetTime` for `TIME`), e.g. `shared/pkg/ratelimit`, IAM sessions.
+
 Coverage threshold is 40% (`task test:coverage`); generated code and mocks are excluded.

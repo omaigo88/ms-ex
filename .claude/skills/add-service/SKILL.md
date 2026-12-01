@@ -1,6 +1,6 @@
 ---
 name: add-service
-description: Add a new Go service module to the workspace (module skeleton, go.work, Taskfile loops, Dockerfiles, compose, mockery, docs). Use when a task introduces a new microservice such as AssemblyService.
+description: Add a new Go service module to the workspace (module skeleton, go.work, Taskfile loops, shared Dockerfile target, compose, mockery, docs). Use when a task introduces a new microservice such as AssemblyService.
 ---
 
 # Add a service module
@@ -21,8 +21,10 @@ Reference: `assembly/` (added in week 5).
 3. **Taskfile** — add the module to `MODULES`, the `build` and `lint` package
    lists, every `for mod in …` loop (test, test:coverage, coverage merge), and a
    `run:<svc>` task.
-4. **Docker** — `<svc>/Dockerfile` copying the pattern of `assembly/Dockerfile`;
-   add `COPY <svc>/go.mod <svc>/go.sum ./<svc>/` to **every other Dockerfile** too.
+4. **Docker** — in `deploy/docker/Dockerfile`: add `<svc>` to the builder's build
+   loop and a `FROM runtime AS <svc>`
+   target (copy the assembly target). Compose: `dockerfile: deploy/docker/Dockerfile`,
+   `target: <svc>`.
 5. **Compose** — service in `deploy/compose/docker-compose.yaml` with env vars,
    `depends_on` (healthchecks / `kafka-init`), port only if it serves traffic.
    Postgres per service if it owns data (own `<svc>.env`, own host port, migrations dir, `migrate:<svc>:*` tasks).
