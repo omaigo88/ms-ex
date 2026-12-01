@@ -2,9 +2,11 @@
 
 Five Go services build a toy "order a spaceship" system:
 
-- **OrderService** — HTTP API (`:8080`), the only service a client talks to
-  directly. Owns orders (PostgreSQL). Kafka producer of `OrderPaid`, consumer
-  of `ShipAssembled`.
+- **OrderService** — HTTP API, the only service a client talks to directly,
+  reached through **Nginx** (`:8080`) which balances round-robin over **3
+  replicas**. Every request is checked against a **distributed rate limiter**
+  (GCRA in a dedicated Redis) shared by all replicas. Owns orders
+  (PostgreSQL). Kafka producer of `OrderPaid`, consumer of `ShipAssembled`.
 - **InventoryService** — gRPC (`:50051`), owns the parts catalog, stock and
   reservations (PostgreSQL).
 - **PaymentService** — gRPC (`:50052`), processes payments (stateless).
@@ -187,6 +189,44 @@ sequenceDiagram
 - Unknown login and wrong password both return `Unauthenticated` ("invalid
   login or password"); for an unknown login IAM still runs a bcrypt compare
   against a dummy hash so both cases take the same time.
+
+## Rate limiting
+
+```mermaid
+flowchart LR
+    Client(["HTTP Client"]) -- ":8080" --> Nginx
+    subgraph Docker["Docker network"]
+        Nginx -- "round-robin" --> O1["order-service-1\n:8080"]
+        Nginx -- "round-robin" --> O2["order-service-2\n:8080"]
+        Nginx -- "round-robin" --> O3["order-service-3\n:8080"]
+    end
+    O1 & O2 & O3 -- "GCRA (Lua)" --> RL[("redis-ratelimit")]
+    O1 & O2 & O3 -- "gRPC" --> Down["Inventory · Payment · IAM"]
+    O1 & O2 & O3 -- "Kafka" --> Asm["AssemblyService"]
+```
+
+- **Where.** `RateLimitMiddleware` (`order/pkg/api/ratelimit.go`) is the
+  first thing after the `otelhttp` span: `otelhttp → rate limit → auth →
+  ogen`. Rejected requests are traced and counted, and never reach IAM.
+- **Key.** The client IP. Nginx overwrites `X-Real-IP` with the peer address
+  (clients can't spoof it, and Order has no host port of its own);
+  `RemoteAddr` is the fallback for direct access in tests.
+- **Algorithm.** GCRA (`shared/pkg/ratelimit`): one Redis key per client
+  holds the *theoretical arrival time*; a Lua script reads it, takes "now"
+  from Redis `TIME` (one clock for all replicas), and allows the request iff
+  `max(TAT, now) + 1/rate − burst/rate ≤ now`, storing the new TAT with a TTL
+  equal to the time to full refill. The script runs atomically, so the three
+  replicas share **one** budget: the limit is `RATE_LIMIT_RPS` (default 50/s)
+  with bursts of `RATE_LIMIT_BURST` (50) per IP in total, not per replica.
+- **Response.** Over the limit → **429** `{"code":429,"message":"too many
+  requests"}` with `Retry-After` (seconds) and `X-RateLimit-Remaining`.
+- **Failure mode.** If `redis-ratelimit` is unreachable the middleware logs a
+  warning and lets the request through (fail open) — the limiter must not
+  take the API down.
+- **Seeing it.** `task load:http` (vegeta, default 200 req/s for 60 s through
+  Nginx) prints accepted vs 429 against the expected shared budget and the
+  per-replica split; the Grafana "Orders" dashboard has *HTTP RPS by status
+  code*, *HTTP RPS by instance* and *Accepted vs rate-limited*.
 
 ## Order lifecycle
 
@@ -402,7 +442,9 @@ container name:
 flowchart LR
     subgraph "docker compose (project: ms-ex)"
         direction LR
-        Order["order\n:8080"]
+        Nginx["nginx\n:8080"]
+        Order["order × 3 replicas\n:8080 (no host port)"]
+        RedisRL[("redis-ratelimit\n:6380 on host")]
         OrderPG[("order-postgres\n:5432")]
         Inventory["inventory\n:50051"]
         InventoryPG[("inventory-postgres\n:5433 on host")]
@@ -424,6 +466,8 @@ flowchart LR
             Jaeger["jaeger\n:16686"]
         end
 
+        Nginx -- "round-robin" --> Order
+        Order -- "GCRA" --> RedisRL
         Order --> OrderPG
         Order -- "inventory:50051" --> Inventory
         Order -- "payment:50052" --> Payment
@@ -442,7 +486,7 @@ flowchart LR
         Grafana --> Prom
     end
 
-    Host(["Host (curl / grpcurl / browser)"]) -- "localhost:8080" --> Order
+    Host(["Host (curl / grpcurl / browser)"]) -- "localhost:8080" --> Nginx
     Host -- "localhost:50053" --> IAM
     Host -- "localhost:8090" --> KafkaUI
     Host -- "localhost:5601 · 3000 · 16686 · 9090" --> Obs
@@ -456,7 +500,14 @@ flowchart LR
   services start after the collector (`depends_on … required: false`).
   Order and Assembly start only after `kafka-init` has created the topics;
   IAM starts after `iam-postgres` and `redis` are healthy, and Order and
-  Inventory depend on IAM.
+  Inventory depend on IAM. `order` runs with `deploy.replicas: 3`
+  (`ms-ex-order-1..3`, one consumer group splitting the `ship.assembled`
+  partitions) and needs a healthy `redis-ratelimit`; `nginx` re-resolves the
+  `order` name through Docker DNS, so recreated replicas are picked up.
+- Images come from one Dockerfile, `deploy/docker/Dockerfile`: a shared
+  `builder` stage compiles all five services once (modules and build output
+  live in BuildKit cache mounts shared across builds); each compose service selects its runtime stage with
+  `target: <service>`.
 - App containers get `DB_URI` / `KAFKA_BROKERS` pointed at in-network
   hostnames; the host-side `DB_URI` in `order.env` / `inventory.env` is for
   `goose` running on the host. Host-run services (`task run:*`) use Kafka at
@@ -470,8 +521,9 @@ flowchart LR
   migrate → register/login through IAM (grpcurl in a container on the compose
   network) → auth checks (401s, Redis TTL, Inventory metadata) → HTTP
   scenarios and error cases as the logged-in user → waits for the Kafka chain
-  to bring an order to `ASSEMBLED` → checks stock in Postgres → restarts
-  `order` to prove persistence → checks the run's logs in Elasticsearch,
+  to bring an order to `ASSEMBLED` → checks stock in Postgres → round-robin
+  over 3 replicas and the shared rate limit (300 parallel requests) →
+  restarts an `order` replica to prove persistence → checks the run's logs in Elasticsearch,
   business metrics in Prometheus and distributed traces in Jaeger, plus the
   UIs → logout → `task down`.
 
@@ -485,6 +537,7 @@ maps them with `errors.Is`. Repository "not found" is a plain sentinel
 | Error | Order HTTP | Inventory gRPC |
 |---|---|---|
 | no / invalid / expired / logged-out session | 401 (auth middleware) | `Unauthenticated` (interceptor) |
+| over the per-IP rate limit | 429 + `Retry-After` (rate-limit middleware, before auth) | — |
 | order / component / part not found | 404 | `NotFound` |
 | invalid input (missing field, malformed UUID, bad enum) | 400 (ogen validation) | `InvalidArgument` |
 | order already paid / cancelled / assembled | 409 | — |
@@ -520,6 +573,11 @@ return (redelivery), business "can't apply" → log and skip.
   headers, so OrderPaid → AssemblyService → ShipAssembled → CommitParts shows
   up as separate traces (CommitParts' own trace starts in Order's consumer);
   AssemblyService exports logs only. No DB/Redis client spans either.
+- **Rate limit is per client IP.** Clients behind one NAT share a budget;
+  there are no per-user or per-endpoint limits. If `redis-ratelimit` is down
+  the limiter fails open (no limiting). `X-Real-IP` is trusted only because
+  Order is reachable through Nginx alone.
+- **Nginx is a single entry point** (one container, no HA).
 - **Telemetry is best-effort.** If the collector is down, services keep
   working and drop telemetry after the exporters' retries; Jaeger stores
   traces in memory (lost on restart).

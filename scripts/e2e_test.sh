@@ -9,6 +9,9 @@
 # Finally it checks that the run's logs, business metrics and distributed
 # traces arrived in Elasticsearch, Prometheus and Jaeger.
 #
+# The Order API is reached through Nginx (round-robin over 3 replicas) and is
+# rate limited per client IP by one GCRA budget shared by all replicas.
+#
 # Usage: scripts/e2e_test.sh
 # (also wired up as `task test:e2e`)
 
@@ -139,13 +142,24 @@ assert_contains() {
 }
 
 echo "==> Starting the infrastructure with observability (task up-all)..."
-task -d "$REPO_ROOT" up-all || exit 1
+# Set before starting: if up-all fails halfway, cleanup still removes what
+# did come up.
 STACK_UP=1
+task -d "$REPO_ROOT" up-all || exit 1
 
 wait_for_port 50053 IAMService || exit 1
 wait_for_port 50051 InventoryService || exit 1
 wait_for_port 50052 PaymentService || exit 1
-wait_for_port 8080 OrderService || exit 1
+wait_for_port 8080 Nginx || exit 1
+
+# Nginx answers before the order replicas do; wait until all three serve
+# (an unauthenticated request gets 401 from Order itself, 502 from Nginx otherwise).
+order_ready() {
+	for _ in 1 2 3; do
+		[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/v1/orders/$RANDOM_UUID")" = "401" ] || return 1
+	done
+}
+for _ in $(seq 1 60); do order_ready && break; sleep 1; done
 
 echo "==> Applying migrations..."
 task -d "$REPO_ROOT" migrate:inventory:up || exit 1
@@ -277,6 +291,45 @@ else
 	fail "Kafka UI on localhost:8090 -> $ui_status"
 fi
 
+# R1: Nginx balances round-robin over the three order replicas
+upstreams=$(for _ in $(seq 1 30); do
+	curl_auth -o /dev/null -D - "$BASE_URL/api/v1/orders/$ORDER1" | tr -d '\r' | awk 'tolower($1)=="x-upstream:" {print $2}'
+done | sort -u | wc -l | tr -d ' ')
+if [ "$upstreams" = "3" ]; then
+	echo "PASS: Nginx spread 30 requests over 3 order replicas"
+else
+	fail "Nginx round-robin -> expected 3 distinct X-Upstream, got $upstreams"
+fi
+
+# R2-R3: one rate limit shared by all replicas (GCRA in redis-ratelimit).
+# 300 parallel requests from one IP: at most burst + rps*elapsed get through,
+# far below what three per-replica limiters would let through.
+LIMIT_RPS=${RATE_LIMIT_RPS:-50}
+LIMIT_BURST=${RATE_LIMIT_BURST:-50}
+sleep 2 # let the bucket refill after the scenarios above
+burst_start=$(date +%s.%N 2>/dev/null || date +%s)
+# Each line: "<status> <Retry-After header>" (curl >= 7.84 for %header{}).
+codes=$(seq 1 300 | xargs -P 50 -I{} curl -s -o /dev/null -w '%{http_code} %header{retry-after}\n' \
+	-H "Authorization: $AUTH" "$BASE_URL/api/v1/orders/$RANDOM_UUID")
+burst_end=$(date +%s.%N 2>/dev/null || date +%s)
+accepted=$(echo "$codes" | grep -c '^404 ')
+limited=$(echo "$codes" | grep -c '^429 ')
+max_shared=$(awk -v s="$burst_start" -v e="$burst_end" -v r="$LIMIT_RPS" -v b="$LIMIT_BURST" 'BEGIN { printf "%d", b + r * (e - s + 1) }')
+if [ "$limited" -gt 0 ] && [ "$accepted" -le "$max_shared" ] && [ $((accepted + limited)) -eq 300 ]; then
+	echo "PASS: shared rate limit -> $accepted accepted, $limited x 429 (one shared budget allows <= $max_shared; three separate ones ~$((max_shared * 3)))"
+else
+	fail "shared rate limit -> accepted $accepted, 429 $limited, other $((300 - accepted - limited)); expected 429s and accepted <= $max_shared"
+fi
+# Checked on the 429s of the burst itself: a request sent afterwards would
+# already be allowed (the budget refills every 1/RATE_LIMIT_RPS seconds).
+without_retry_after=$(echo "$codes" | grep -cE '^429 *$')
+if [ "$limited" -gt 0 ] && [ "$without_retry_after" -eq 0 ]; then
+	echo "PASS: every 429 carries Retry-After (e.g. $(echo "$codes" | grep '^429 ' | head -1 | cut -d' ' -f2)s)"
+else
+	fail "$without_retry_after of $limited x 429 lack Retry-After"
+fi
+sleep 2 # refill before the next scenarios
+
 # 21-30: observability (asserted here, after the flows above produced telemetry)
 
 # UIs answer
@@ -304,6 +357,13 @@ poll "Prometheus orders_created_total >= 3" 60 prom_at_least orders_created_tota
 poll "Prometheus orders_paid_total{payment_method=CARD} >= 1" 60 prom_at_least 'orders_paid_total{payment_method="CARD"}' 1
 poll "Prometheus orders_cancelled_total >= 1" 60 prom_at_least orders_cancelled_total 1
 poll "Prometheus orders_assembled_total >= 1" 60 prom_at_least orders_assembled_total 1
+poll "Prometheus recorded 429 responses" 60 prom_at_least 'http_server_request_duration_seconds_count{service_name="order-service",http_response_status_code="429"}' 1
+order_instances() {
+	curl -fsS -G http://localhost:9090/api/v1/query \
+		--data-urlencode 'query=count(count by (host_name) (http_server_request_duration_seconds_count{service_name="order-service"}))' |
+		jq -e '(.data.result[0].value[1] // "0" | tonumber) == 3'
+}
+poll "Prometheus sees HTTP traffic from 3 order instances" 60 order_instances
 
 # Traces: one create-order trace spans Order -> IAM and Order -> Inventory -> IAM;
 # the pay trace reaches Payment
@@ -321,7 +381,7 @@ poll "Jaeger trace of POST /api/v1/orders/{order_uuid}/pay spans order, iam, pay
 
 # 31: data survives an Order restart (Postgres), and so does the session (Redis)
 docker restart ms-ex-order-1 >/dev/null 2>&1
-wait_for_port 8080 OrderService || exit 1
+for _ in $(seq 1 60); do order_ready && break; sleep 1; done
 assert_status GET "/api/v1/orders/$ORDER1" "" 200 '"status":"ASSEMBLED"'
 
 # 32: logout deletes the session — the same token is rejected afterwards

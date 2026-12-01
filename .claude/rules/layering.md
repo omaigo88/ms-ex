@@ -25,6 +25,10 @@ Dependency direction is strictly `cmd → internal/app → pkg/{api,kafka} → p
   Inventory forward the session via `auth.UnaryClientInterceptor()` (wired in
   `internal/app`). A new RPC that must work without a user session (system
   calls, e.g. from Kafka) needs an explicit entry in the interceptor's allowlist.
+- **Rate limiting** is an edge concern too: Order's `RateLimitMiddleware`
+  (`pkg/api`) runs before auth with a consumer-owned `RateLimiter` interface;
+  the GCRA implementation lives in `shared/pkg/ratelimit`. Business logic never
+  sees it.
 - **`pkg/kafka`** — the async equivalent of `pkg/api`: decode the event, call the
   service, return its error. No business logic.
 - **`pkg/service`** — business rules and orchestration. Declares the interfaces

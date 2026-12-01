@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"time"
 
 	trmpgx "github.com/avito-tech/go-transaction-manager/drivers/pgxv5/v2"
 	"github.com/avito-tech/go-transaction-manager/trm/v2/manager"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -34,6 +36,7 @@ import (
 	authv1 "github.com/omaigo88/shared/pkg/proto/auth/v1"
 	inventoryv1 "github.com/omaigo88/shared/pkg/proto/inventory/v1"
 	paymentv1 "github.com/omaigo88/shared/pkg/proto/payment/v1"
+	"github.com/omaigo88/shared/pkg/ratelimit"
 	"github.com/omaigo88/shared/pkg/telemetry"
 	"github.com/omaigo88/shared/pkg/tracing"
 )
@@ -42,6 +45,9 @@ const (
 	defaultInventoryServiceAddress = "localhost:50051"
 	defaultPaymentServiceAddress   = "localhost:50052"
 	defaultIAMServiceAddress       = "localhost:50053"
+	defaultRateLimitRedisAddress   = "localhost:6380"
+	defaultRateLimitRPS            = 50
+	defaultRateLimitBurst          = 50
 	defaultKafkaBrokers            = "localhost:9094"
 
 	consumerGroupID = "order-service"
@@ -80,8 +86,10 @@ type Container struct {
 
 // New builds a Container: connects to Postgres (DB_URI), to
 // InventoryService/PaymentService/IAMService (INVENTORY_SERVICE_ADDRESS/
-// PAYMENT_SERVICE_ADDRESS/IAM_SERVICE_ADDRESS, defaulting to localhost) and
-// to Kafka (KAFKA_BROKERS, defaulting to localhost:9094).
+// PAYMENT_SERVICE_ADDRESS/IAM_SERVICE_ADDRESS, defaulting to localhost), to
+// Kafka (KAFKA_BROKERS, defaulting to localhost:9094) and to the rate
+// limiter's Redis (RATE_LIMIT_REDIS_ADDRESS, default localhost:6380; limit
+// RATE_LIMIT_RPS requests/s with bursts of RATE_LIMIT_BURST per client IP).
 func New(ctx context.Context) (_ *Container, err error) {
 	c := &Container{}
 
@@ -161,8 +169,22 @@ func New(ctx context.Context) (_ *Container, err error) {
 
 	// otelhttp is outermost so the request span covers authentication too and
 	// the auth middleware's Whoami call becomes its child.
+	limit, err := rateLimitFromEnv()
+	if err != nil {
+		return nil, err
+	}
+
+	rateLimitRedis := redis.NewClient(&redis.Options{
+		Addr: getEnv("RATE_LIMIT_REDIS_ADDRESS", defaultRateLimitRedisAddress),
+	})
+	c.closers = append(c.closers, func() { _ = rateLimitRedis.Close() })
+
+	// otelhttp → rate limit → auth → ogen: rejected requests are still traced
+	// and counted, and never reach IAM.
 	c.Handler = otelhttp.NewHandler(
-		api.AuthMiddleware(authv1.NewAuthServiceClient(iamConn))(server),
+		api.RateLimitMiddleware(ratelimit.New(rateLimitRedis, "order-http"), limit)(
+			api.AuthMiddleware(authv1.NewAuthServiceClient(iamConn))(server),
+		),
 		"order-http",
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			return r.Method + " " + spanRoute(r.URL.Path)
@@ -170,6 +192,31 @@ func New(ctx context.Context) (_ *Container, err error) {
 	)
 
 	return c, nil
+}
+
+// rateLimitFromEnv reads RATE_LIMIT_RPS and RATE_LIMIT_BURST.
+func rateLimitFromEnv() (ratelimit.Limit, error) {
+	limit := ratelimit.Limit{Rate: defaultRateLimitRPS, Burst: defaultRateLimitBurst}
+
+	if raw := os.Getenv("RATE_LIMIT_RPS"); raw != "" {
+		rps, err := strconv.ParseFloat(raw, 64)
+		if err != nil || rps <= 0 {
+			return ratelimit.Limit{}, fmt.Errorf("invalid RATE_LIMIT_RPS %q", raw)
+		}
+
+		limit.Rate = rps
+	}
+
+	if raw := os.Getenv("RATE_LIMIT_BURST"); raw != "" {
+		burst, err := strconv.Atoi(raw)
+		if err != nil || burst <= 0 {
+			return ratelimit.Limit{}, fmt.Errorf("invalid RATE_LIMIT_BURST %q", raw)
+		}
+
+		limit.Burst = burst
+	}
+
+	return limit, nil
 }
 
 // uuidSegment matches a UUID path segment.

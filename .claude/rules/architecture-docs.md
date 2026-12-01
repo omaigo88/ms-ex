@@ -33,7 +33,7 @@ need a doc update.
 ## How to update
 
 - Edit the affected sections only; keep the existing structure: overview →
-  component diagram → authentication → order lifecycle → event flow (+ events table, delivery
+  component diagram → authentication → rate limiting → order lifecycle → event flow (+ events table, delivery
   semantics) → create/cancel → transactions and concurrency → observability →
   deployment →
   error mapping → known limitations.

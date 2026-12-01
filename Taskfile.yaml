@@ -11,6 +11,7 @@ vars:
   OGEN_VERSION: 'v1.20.3'
   MOCKERY_VERSION: 'v3.7.0'
   GOOSE_VERSION: 'v3.28.0'
+  VEGETA_VERSION: 'v12.13.0'
 
   BIN_DIR: '{{.ROOT_DIR}}/bin'
   GOLANGCI_LINT: '{{.BIN_DIR}}/golangci-lint'
@@ -22,6 +23,7 @@ vars:
   OGEN: '{{.BIN_DIR}}/ogen'
   MOCKERY: '{{.BIN_DIR}}/mockery'
   GOOSE: '{{.BIN_DIR}}/goose'
+  VEGETA: '{{.BIN_DIR}}/vegeta'
 
   COVERAGE_DIR: '{{.ROOT_DIR}}/coverage'
   COVERAGE_FILE: '{{.COVERAGE_DIR}}/coverage.out'
@@ -101,9 +103,17 @@ tasks:
     status:
       - test -x {{.GOOSE}}
 
+  vegeta:install:
+    desc: "Installs vegeta (HTTP load testing)"
+    cmds:
+      - echo '📦 Installing vegeta...'
+      - GOBIN={{.BIN_DIR}} go install github.com/tsenart/vegeta/v12@{{.VEGETA_VERSION}}
+    status:
+      - test -x {{.VEGETA}}
+
   setup:
     desc: "Installs all tools"
-    deps: [formatters:install, golangci-lint:install, buf:install, proto:install-plugins, ogen:install, mockery:install, goose:install]
+    deps: [formatters:install, golangci-lint:install, buf:install, proto:install-plugins, ogen:install, mockery:install, goose:install, vegeta:install]
 
   format:
     desc: "Formats the code (gofumpt + gci)"
@@ -312,6 +322,12 @@ tasks:
     desc: "Runs the API tests"
     cmds:
       - go test -v ./order/tests/...
+
+  load:http:
+    desc: "HTTP load test through Nginx (RATE=200, DURATION=60s): shows the shared rate limit (200 vs 429) and round-robin"
+    deps: [vegeta:install]
+    cmds:
+      - VEGETA={{.VEGETA}} ./scripts/load_http.sh
 
   test:e2e:
     desc: "Brings up the full Docker stack (incl. Kafka) and smoke-tests it end to end with curl"
